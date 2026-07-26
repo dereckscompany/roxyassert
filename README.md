@@ -661,6 +661,74 @@ of the help index.
   regardless; *calling* them is opt-in. Adopt them in one function, a
   few, or all — a function with no typed tags is simply left alone.
 
+## Standalone use — no package required
+
+Everything above happens at `document()` time, inside a real package
+build. Code that is deliberately *not* a package — a prototype strategy,
+a research scratch script, anything not yet promoted — gets none of it:
+the annotations look right, but the
+`assert_args_*()`/`assert_return_*()` helper they call is never
+generated, so the function fails at runtime with
+`could not find function "assert_args_..."`.
+
+`generate_contracts(input, output = NULL, exclude = NULL)` is the fix.
+Point it at a directory or a character vector of file paths and it
+produces the same contracts a real package build would:
+
+``` r
+# a directory of loose R files (its top-level *.R files are used)
+roxyassert::generate_contracts("prototypes/", output = "prototypes/contracts-generated.R")
+
+# or a vector of individual files, returned without writing anything
+code <- roxyassert::generate_contracts(c("R/a.R", "R/b.R"))
+```
+
+Or from the shell, once roxyassert is installed:
+
+``` bash
+Rscript "$(Rscript -e 'cat(system.file("generate-contracts.R", package = "roxyassert"))')" prototypes/ prototypes/contracts-generated.R
+```
+
+- **`input`** — a single directory (top-level `*.R`/`*.r` files, not
+  scanned recursively) or a character vector of individual file paths.
+- **`output`** — a file path to write to, or `NULL` (the default) to
+  only return the generated code, so it can be inspected or tested
+  before committing to a file.
+- **`exclude`** — one or more regular expressions matched against each
+  candidate file’s basename, for driver/pilot scripts that must not be
+  sourced (see below).
+
+**Correct on R6 classes.** The obvious shortcut —
+`roxygen2::roc_proc_text(contract_roclet(), src)` over raw source text,
+which is what this package’s own test suite uses to exercise the roclet
+in isolation — silently never generates an R6 method’s contract: it
+finds one block per top-level assignment and never descends into a
+class’s `public = list(...)` to find a method’s own roxygen block. Every
+`assert_args_<Class>__<method>` a codebase of R6-based classes relies on
+then goes missing, with no warning. `generate_contracts()` instead
+builds a throwaway package skeleton in a tempdir, copies the input files
+into it, and drives the real `roxygen2::parse_package()` machinery over
+it — the same path a package’s own `document()` takes, R6 method
+association included. The skeleton is removed before the function
+returns; the only file it ever writes is `output`, and only when one is
+given.
+
+**Generation executes your code.** Recovering a real R6 object (so its
+methods can be matched to their roxygen blocks) requires *loading* the
+input as R, not merely parsing it — so every non-excluded file is
+sourced, and anything in it that is not inert (fetching, sweeping,
+plotting, …) runs. Use `exclude` (e.g. `exclude = "^run_"`) to keep a
+driver script out of the build without moving it elsewhere.
+
+**Fails loudly, and names the file (and line).** A malformed annotation
+aborts the whole call rather than writing a partial contracts file, and
+— both here and during a normal package `document()`/`roxygenise()` run
+— the error now also names the source file and, where it can be
+recovered, the line it came from
+(`in R/Foo.R:12: roxyassert: in @param 'x': ...`), not only the tag.
+`generate_contracts()`’s own failures resolve back to the real input
+path you passed in, never the throwaway tempdir it built internally.
+
 ## Why annotations, not in-code types
 
 Packages like [`typed`](https://github.com/moodymudskipper/typed)

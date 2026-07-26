@@ -37,17 +37,91 @@ contract_roclet <- function() {
 
 #' @exportS3Method roxygen2::roclet_process
 roclet_process.roclet_contract <- function(x, blocks, env, base_path) {
-  registry <- .ra_type_registry(blocks)
+  registry <- tryCatch(.ra_type_registry(blocks), error = function(e) .ra_locate_error(e, NULL))
   code <- list()
   exports <- character()
   for (block in blocks) {
-    res <- .ra_block_contract(block, registry)
+    res <- tryCatch(
+      .ra_block_contract(block, registry),
+      # A safety net, not the primary mechanism: .ra_parse_or_stop() /
+      # .ra_resolve_or_stop() / .ra_type_def() already raise a precisely
+      # located (file:line) error at the point a bad annotation is found.
+      # This only fires for something that slipped through unlocated (a
+      # whole-block validation, or a future stop() nobody threaded a tag
+      # through yet) — in which case the block's file is still better than
+      # nothing.
+      error = function(e) .ra_locate_error(e, block$file)
+    )
     if (length(res$code) > 0L) {
       code[[length(code) + 1L]] <- res$code
     }
     exports <- c(exports, res$exports)
   }
   return(list(code = code, exports = unique(exports)))
+}
+
+# ---- error location: name the FILE (and line, when known) a bad annotation
+# came from --------------------------------------------------------------
+#
+# Every roxygen2 block/tag carries its own `$file` / `$line` (the srcref
+# roxygen2 attaches while parsing) whenever it was read off disk -- a real
+# package's document()/roxygenise() run, or generate_contracts()'s standalone
+# path (over a throwaway package build; see R/generate_contracts.R). Only
+# roxygen2::roc_proc_text()'s in-memory text (this package's own tests use it
+# throughout, via the `proc_code()`/`genf()` helpers) has no real file: its
+# blocks report the file as the literal string "<text>".
+#
+# `.ra_stop_located()` is how an error gets a location attached AT THE POINT
+# it is raised (inside .ra_parse_or_stop() / .ra_resolve_or_stop() /
+# .ra_type_def(), which each have a specific tag's line in hand) -- this is
+# what gives a bad-annotation error a precise `file:line`, not just a file.
+# `.ra_locate_error()` is the coarser fallback `roclet_process.roclet_contract()`
+# applies to anything that reaches it WITHOUT a location already attached
+# (whole-block errors with no single offending line, or a stop() this package
+# has not yet taught to locate itself) -- it adds the enclosing block's file
+# (no line, since nothing narrower is known), or explicitly admits "unknown
+# file" rather than silently reproducing the old, location-free message.
+# Either way, a message that already carries a location (marked by the
+# "roxyassert_located_error" class) is re-signalled untouched: whichever call
+# site is closest to the actual mistake wins, and the location is never
+# doubled up.
+
+# Format a (file, line) pair as a location string. Never returns a path that
+# doesn't resolve to something a caller could actually open -- "<text>" (an
+# in-memory roc_proc_text() source) and any genuinely missing file are both
+# reported as the literal "unknown file", explicitly, rather than an absent
+# or misleading location.
+.ra_location_str <- function(file, line = NA_integer_) {
+  known_file <- !is.null(file) && length(file) == 1L && !is.na(file) && nzchar(file) && !identical(file, "<text>")
+  if (!known_file) {
+    return("unknown file")
+  }
+  known_line <- !is.null(line) && length(line) == 1L && !is.na(line)
+  if (known_line) {
+    return(sprintf("%s:%d", file, as.integer(line)))
+  }
+  return(sprintf("%s (line unknown)", file))
+}
+
+# Raise a located error: `msg` prefixed with "in <file[:line]>: ", tagged with
+# a marker class so an outer, coarser handler (.ra_locate_error()) knows not
+# to add a second, less precise location on top.
+.ra_stop_located <- function(msg, file, line = NA_integer_) {
+  cond <- structure(
+    class = c("roxyassert_located_error", "error", "condition"),
+    list(message = paste0("in ", .ra_location_str(file, line), ": ", msg), call = NULL)
+  )
+  stop(cond)
+}
+
+# Re-signal a caught error `e`, adding a (file-only) location unless it is
+# already located -- in which case it is re-thrown completely unchanged, so
+# the precise, tag-level location wins over this coarser, block-level one.
+.ra_locate_error <- function(e, file) {
+  if (inherits(e, "roxyassert_located_error")) {
+    stop(e)
+  }
+  return(.ra_stop_located(conditionMessage(e), file))
 }
 
 #' @exportS3Method roxygen2::roclet_output
@@ -362,7 +436,7 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
 .ra_assert_bare_tag <- function(block, tagname) {
   for (tag in roxygen2::block_get_tags(block, tagname)) {
     if (nzchar(trimws(.ra_tag_text(tag)))) {
-      stop(
+      .ra_stop_located(
         sprintf(
           paste0(
             "roxyassert: @%s takes no arguments; it applies to the whole block. ",
@@ -370,7 +444,8 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
           ),
           tagname
         ),
-        call. = FALSE
+        block$file,
+        tag$line
       )
     }
   }
@@ -402,19 +477,21 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
 
 # Drop the @noassert-exempted params from a param list (name/ast records), after
 # verifying every exempted name actually IS a documented param of `where`.
-.ra_apply_noassert <- function(params, names, where) {
+.ra_apply_noassert <- function(params, names, where, file) {
   if (length(names) == 0L) {
     return(params)
   }
   have <- vapply(params, function(p) p$name, character(1))
   unknown <- setdiff(names, have)
   if (length(unknown) > 0L) {
-    stop(
-      "roxyassert: @noassert ",
-      where,
-      " names a parameter that is not documented: ",
-      paste(unknown, collapse = ", "),
-      call. = FALSE
+    .ra_stop_located(
+      paste0(
+        "roxyassert: @noassert ",
+        where,
+        " names a parameter that is not documented: ",
+        paste(unknown, collapse = ", ")
+      ),
+      file
     )
   }
   return(Filter(function(p) !(p$name %in% names), params))
@@ -427,18 +504,27 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
 # when the @type is never used; the returned nodes are fully built-in.
 .ra_type_registry <- function(blocks) {
   raw <- list()
+  file_of <- list() # name -> (file, line) of its defining tag, for a later resolution error
+  line_of <- list()
   for (block in blocks) {
     for (tag in roxygen2::block_get_tags(block, "type")) {
-      entry <- .ra_type_def(tag)
+      # .ra_type_def() already raises a precisely located error itself; no
+      # wrapping needed here.
+      entry <- .ra_type_def(tag, block$file)
       if (!is.null(raw[[entry$name]])) {
-        stop("roxyassert: duplicate @type '", entry$name, "'", call. = FALSE)
+        .ra_stop_located(paste0("roxyassert: duplicate @type '", entry$name, "'"), block$file, tag$line)
       }
       raw[[entry$name]] <- entry$node
+      file_of[[entry$name]] <- block$file
+      line_of[[entry$name]] <- tag$line
     }
   }
   registry <- list()
   for (nm in names(raw)) {
-    registry[[nm]] <- .ra_resolve_node(raw[[nm]], raw, nm)
+    registry[[nm]] <- tryCatch(
+      .ra_resolve_node(raw[[nm]], raw, nm),
+      error = function(e) .ra_stop_located(conditionMessage(e), file_of[[nm]], line_of[[nm]])
+    )
   }
   return(registry)
 }
@@ -446,26 +532,29 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
 # Parse one @type tag into list(name=, node=): a leading name then a single-type
 # annotation. Errors on a missing name/type, a shadowed built-in, or a multi-
 # alternative / nullable definition (those modifiers belong at the use site).
-.ra_type_def <- function(tag) {
+.ra_type_def <- function(tag, file) {
   raw <- .ra_tag_text(tag)
   m <- regmatches(raw, regexec("^\\s*([A-Za-z.][A-Za-z0-9._]*)\\s+([\\s\\S]*)$", raw, perl = TRUE))[[1]]
   if (length(m) != 3L) {
-    stop("roxyassert: @type needs a name and a type, e.g. @type OrderAck (data.table)", call. = FALSE)
+    .ra_stop_located("roxyassert: @type needs a name and a type, e.g. @type OrderAck (data.table)", file, tag$line)
   }
   name <- m[[2]]
   if (name %in% .ra_type_reserved) {
-    stop("roxyassert: @type cannot shadow the built-in type '", name, "'", call. = FALSE)
+    .ra_stop_located(paste0("roxyassert: @type cannot shadow the built-in type '", name, "'"), file, tag$line)
   }
-  ast <- .ra_parse_or_stop(m[[3]], sprintf("@type '%s'", name))
+  ast <- .ra_parse_or_stop(m[[3]], sprintf("@type '%s'", name), file, tag$line)
   if (is.null(ast)) {
-    stop("roxyassert: @type '", name, "' has no parseable (type)", call. = FALSE)
+    .ra_stop_located(paste0("roxyassert: @type '", name, "' has no parseable (type)"), file, tag$line)
   }
   if (length(ast$alternatives) != 1L || isTRUE(ast$null_ok)) {
-    stop(
-      "roxyassert: @type '",
-      name,
-      "' must define a single type (no '|' union, '?' or '| NULL'; add those where you use it)",
-      call. = FALSE
+    .ra_stop_located(
+      paste0(
+        "roxyassert: @type '",
+        name,
+        "' must define a single type (no '|' union, '?' or '| NULL'; add those where you use it)"
+      ),
+      file,
+      tag$line
     )
   }
   return(list(name = name, node = ast$alternatives[[1]]))
@@ -493,12 +582,14 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
   if (.ra_block_has_tag(block, "exportassert")) {
     .ra_assert_bare_tag(block, "exportassert")
     if (length(nms) == 0L) {
-      stop(
+      exportassert_tag <- roxygen2::block_get_tag(block, "exportassert")
+      .ra_stop_located(
         paste0(
           "roxyassert: @exportassert on a block that generates no assert helper ",
           "(add @genassert to its @type, or typed @param/@return to a function)."
         ),
-        call. = FALSE
+        block$file,
+        if (!is.null(exportassert_tag)) exportassert_tag$line else NA_integer_
       )
     }
     exports <- nms
@@ -523,13 +614,14 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
   # code generation — their types are still validated and rendered, just not
   # enforced (a guard does that).
   params <- lapply(.ra_block_params(block), function(p) {
-    p$ast <- .ra_resolve_or_stop(p$ast, registry, sprintf("@param '%s'", p$name))
+    p$ast <- .ra_resolve_or_stop(p$ast, registry, sprintf("@param '%s'", p$name), block$file, p$line)
     return(p)
   })
-  params <- .ra_apply_noassert(params, no$names, sprintf("on %s()", fn))
-  ret <- .ra_block_return(block)
-  if (!is.null(ret)) {
-    ret <- .ra_resolve_or_stop(ret, registry, "@return")
+  params <- .ra_apply_noassert(params, no$names, sprintf("on %s()", fn), block$file)
+  ret_info <- .ra_block_return(block)
+  ret <- NULL
+  if (!is.null(ret_info)) {
+    ret <- .ra_resolve_or_stop(ret_info$ast, registry, "@return", block$file, ret_info$line)
   }
   return(list(code = .ra_assemble(fn, params, ret), names = .ra_assemble_names(fn, params, ret)))
 }
@@ -548,7 +640,12 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
   .ra_assert_bare_tag(block, "genassert")
   type_tags <- roxygen2::block_get_tags(block, "type")
   if (length(type_tags) == 0L) {
-    stop("roxyassert: @genassert requires at least one @type in the same block.", call. = FALSE)
+    genassert_tag <- roxygen2::block_get_tag(block, "genassert")
+    .ra_stop_located(
+      "roxyassert: @genassert requires at least one @type in the same block.",
+      block$file,
+      if (!is.null(genassert_tag)) genassert_tag$line else NA_integer_
+    )
   }
   code <- character()
   nms <- character()
@@ -556,7 +653,7 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
     # .ra_type_registry() already parsed this tag once (validating it and
     # emitting any deprecation warning); re-parsing here is only to recover the
     # name, so muffle warnings to keep it one warning per tag.
-    name <- suppressWarnings(.ra_type_def(tag))$name
+    name <- suppressWarnings(.ra_type_def(tag, block$file))$name
     helper <- .ra_build_type_helper(name, registry[[name]])
     code <- c(if (length(code) > 0L) c(code, "") else code, helper)
     nms <- c(nms, paste0("assert_type_", name))
@@ -576,10 +673,11 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
 }
 
 # Resolve a parsed annotation's named types against the registry, re-raising any
-# error (unknown type, cycle) with the documentation location.
-.ra_resolve_or_stop <- function(ast, registry, where) {
+# error (unknown type, cycle) with the documentation location (both the tag
+# text -- `where` -- and, now, the source file:line it came from).
+.ra_resolve_or_stop <- function(ast, registry, where, file, line = NA_integer_) {
   return(tryCatch(.ra_resolve_slot(ast, registry), error = function(e) {
-    stop("roxyassert: in ", where, ": ", conditionMessage(e), call. = FALSE)
+    return(.ra_stop_located(paste0("roxyassert: in ", where, ": ", conditionMessage(e)), file, line))
   }))
 }
 
@@ -612,16 +710,18 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
   return(nms)
 }
 
-# Parse one annotation, re-raising any error with the documentation location.
-# After a successful parse, emit ONE deprecation warning per tag if any slot in
-# the annotation used the type-side '?' null marker (rather than '| NULL') —
-# the marker's position is now load-bearing (a '?' after a record field NAME
-# means the key may be absent), so the value-level spelling is canonicalised.
-# parse_annotation() itself stays warning-free: direct callers and tests parse
-# without document()-time policy.
-.ra_parse_or_stop <- function(text, where) {
+# Parse one annotation, re-raising any error with the documentation location
+# (the tag text -- `where` -- and the source file:line it came from, when
+# known; see .ra_stop_located()). After a successful parse, emit ONE
+# deprecation warning per tag if any slot in the annotation used the
+# type-side '?' null marker (rather than '| NULL') — the marker's position is
+# now load-bearing (a '?' after a record field NAME means the key may be
+# absent), so the value-level spelling is canonicalised. parse_annotation()
+# itself stays warning-free and file-agnostic: direct callers and tests parse
+# without document()-time policy or location context.
+.ra_parse_or_stop <- function(text, where, file, line = NA_integer_) {
   ast <- tryCatch(parse_annotation(text), error = function(e) {
-    stop("roxyassert: in ", where, ": ", conditionMessage(e), call. = FALSE)
+    return(.ra_stop_located(paste0("roxyassert: in ", where, ": ", conditionMessage(e)), file, line))
   })
   if (!is.null(ast) && .ra_slot_uses_question(ast)) {
     warning(
@@ -669,13 +769,15 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
   return(obj$alias)
 }
 
-# Annotated @param tags, in documentation order, as a list of list(name=, ast=).
-# A multi-name tag (`@param x,y ...`) applies its annotation to each name.
+# Annotated @param tags, in documentation order, as a list of
+# list(name=, ast=, line=) (`line` is the tag's own source line, kept for a
+# later resolution error -- see .ra_block_fn()). A multi-name tag
+# (`@param x,y ...`) applies its annotation to each name.
 .ra_block_params <- function(block) {
   out <- list()
   for (tag in roxygen2::block_get_tags(block, "param")) {
     split <- .ra_param_split(tag)
-    out <- .ra_add_param(out, split$names, split$text, sprintf("@param '%s'", split$names))
+    out <- .ra_add_param(out, split$names, split$text, sprintf("@param '%s'", split$names), block$file, tag$line)
   }
   return(out)
 }
@@ -710,24 +812,28 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
 }
 
 # Append a parsed @param (split across its comma-separated names) to a param list.
-.ra_add_param <- function(out, names, description, where) {
-  ast <- .ra_parse_or_stop(description, where)
+.ra_add_param <- function(out, names, description, where, file, line = NA_integer_) {
+  ast <- .ra_parse_or_stop(description, where, file, line)
   if (is.null(ast)) {
     return(out)
   }
   for (nm in strsplit(names, "\\s*,\\s*")[[1]]) {
-    out[[length(out) + 1L]] <- list(name = nm, ast = ast)
+    out[[length(out) + 1L]] <- list(name = nm, ast = ast, line = line)
   }
   return(out)
 }
 
-# The @return annotation AST, or NULL.
+# The @return annotation AST + its tag's line, as list(ast=, line=), or NULL.
 .ra_block_return <- function(block) {
   tag <- roxygen2::block_get_tag(block, "return")
   if (is.null(tag)) {
     return(NULL)
   }
-  return(.ra_parse_or_stop(.ra_tag_text(tag), "@return"))
+  ast <- .ra_parse_or_stop(.ra_tag_text(tag), "@return", block$file, tag$line)
+  if (is.null(ast)) {
+    return(NULL)
+  }
+  return(list(ast = ast, line = tag$line))
 }
 
 # ---- assemble the generated helpers -----------------------------------------
@@ -781,10 +887,13 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
     info <- by_method[[method]]
     where <- sprintf("method %s()", method)
     params <- lapply(info$params, function(p) {
-      p$ast <- .ra_resolve_or_stop(p$ast, registry, sprintf("@param '%s' of %s", p$name, where))
+      p$ast <- .ra_resolve_or_stop(p$ast, registry, sprintf("@param '%s' of %s", p$name, where), block$file, p$line)
       return(p)
     })
-    ret <- if (!is.null(info$ret)) .ra_resolve_or_stop(info$ret, registry, sprintf("@return of %s", where)) else NULL
+    ret <- NULL
+    if (!is.null(info$ret)) {
+      ret <- .ra_resolve_or_stop(info$ret$ast, registry, sprintf("@return of %s", where), block$file, info$ret$line)
+    }
     fn <- paste0(class, "__", method)
     code <- .ra_assemble(fn, params, ret)
     if (length(code) > 0L) {
@@ -796,7 +905,11 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
 }
 
 # Group the block's method-level @param/@return tags by method name, in source
-# order, returning method -> list(params = list(list(name=, ast=)), ret = ast).
+# order, returning method -> list(params = list(list(name=, ast=, line=)), ret
+# = list(ast=, line=)). Each tag's own `$line` travels with its parsed result,
+# so a later resolution error (an unknown/cyclic @type reference) can still be
+# located precisely even though params/ret are collected here and resolved
+# later, in .ra_block_r6().
 .ra_r6_collect <- function(block, methods) {
   find_method <- .ra_ns_fn("find_method_for_tag")
   by_method <- list()
@@ -818,9 +931,17 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
     if (tag$tag == "param") {
       split <- .ra_param_split(tag)
       where <- sprintf("@param '%s' of method %s()", split$names, method)
-      by_method[[method]]$params <- .ra_add_param(by_method[[method]]$params, split$names, split$text, where)
+      by_method[[method]]$params <- .ra_add_param(
+        by_method[[method]]$params,
+        split$names,
+        split$text,
+        where,
+        block$file,
+        tag$line
+      )
     } else if (tag$tag == "return") {
-      by_method[[method]]$ret <- .ra_parse_or_stop(.ra_tag_text(tag), sprintf("@return of method %s()", method))
+      ast <- .ra_parse_or_stop(.ra_tag_text(tag), sprintf("@return of method %s()", method), block$file, tag$line)
+      by_method[[method]]$ret <- if (is.null(ast)) NULL else list(ast = ast, line = tag$line)
     } else {
       no <- .ra_noassert_split(.ra_tag_text(tag))
       if (is.null(skips[[method]])) {
@@ -839,7 +960,8 @@ roxy_tag_parse.roxy_tag_exportassert <- function(x) {
       by_method[[m]]$params <- .ra_apply_noassert(
         by_method[[m]]$params,
         skips[[m]]$names,
-        sprintf("of method %s()", m)
+        sprintf("of method %s()", m),
+        block$file
       )
     }
   }
