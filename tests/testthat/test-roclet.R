@@ -153,6 +153,53 @@ test_that("R6 method contracts generate through the real on-disk document() path
   expect_true(any(grepl("^assert_return_Store__count <- function\\(value\\)", code)))
 })
 
+test_that("a malformed annotation during a real package build names its FILE and LINE", {
+  # roxygen2::roc_proc_text() (in-memory text, "<text>" as its file) cannot
+  # exercise this -- it is the on-disk build path (a real document()/
+  # roxygenise() run, and generate_contracts()'s standalone path both go
+  # through it) that has a real srcref to report. Without this, a malformed
+  # annotation's error names only the offending TAG ("@param 'sf'"), which is
+  # not unique or greppable across a package with hundreds of annotated
+  # functions -- exactly the debugging cost this location fixes.
+  dir <- withr::local_tempdir()
+  dir.create(file.path(dir, "R"))
+  writeLines(
+    c(
+      "Package: locfixture",
+      "Title: Location fixture",
+      "Version: 0.0.0",
+      "Description: Test fixture.",
+      "License: MIT + file LICENSE",
+      "Encoding: UTF-8"
+    ),
+    file.path(dir, "DESCRIPTION")
+  )
+  writeLines(
+    c(
+      "#' F.",
+      "#' @param sf (named numeric) bad annotation on line 2.",
+      "#' @export",
+      "f <- function(sf) NULL"
+    ),
+    file.path(dir, "R", "bad_annotation.R")
+  )
+  blocks <- suppressMessages(roxygen2::parse_package(dir))
+  err <- tryCatch(
+    {
+      roxygen2::roclet_process(contract_roclet(), blocks, env = NULL, base_path = dir)
+      NULL
+    },
+    error = function(e) e
+  )
+  expect_false(is.null(err))
+  # The FILE, by name -- not just the tag.
+  expect_match(conditionMessage(err), "bad_annotation\\.R", perl = TRUE)
+  # The LINE the @param actually sits on (line 2 of the file above).
+  expect_match(conditionMessage(err), "bad_annotation\\.R:2", perl = TRUE)
+  # The original message content is kept, not replaced.
+  expect_match(conditionMessage(err), "@param 'sf'", fixed = TRUE)
+})
+
 test_that("roclet_output repairs markdown-mangled type fragments in man/*.Rd", {
   # With markdown on, roxygen2 lowers a bare-word type fragment `<Name>` to
   # `\if{html}{\out{<Name>}}` (raw HTML a browser then eats). roclet_output must
